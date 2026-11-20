@@ -60,7 +60,7 @@ function gasFixture() {
   const db = makeSheet([Array(54).fill('header'), fixtureRow('01', 'Existing A'), fixtureRow('03', 'Existing B')], state);
   const client = makeSheet([['header'], ['01', 'old-main-1'], ['03', 'old-main-3'], ['99', 'preserve-client-only']], state);
   const props = new Map();
-  const folders = new Map();
+  const folders = new Map(), driveFiles = new Map();
   const user = { email: 'admin@example.test', class: 'admin' };
   function makeFolder(id) {
     const folder = { id, files: new Map(), getId: () => id, getName: () => id, setTrashed(value) { this.trashed = value; },
@@ -70,12 +70,15 @@ function gasFixture() {
         const child = makeFolder('created-' + state.folderCreates); child.name = name;
         return child;
       },
-      getFilesByName(name) { const file = this.files.get(name); return { hasNext: () => !!file, next: () => file }; },
+      getFilesByName(name) { const file = [...this.files.values()].find(file => file.getName() === name); return { hasNext: () => !!file, next: () => file }; },
       createFile(blob) {
         if (state.failUpload || blob.name.includes('fail')) throw new Error('Drive write denied');
         state.fileCreates++;
-        const file = { getId: () => 'file-' + state.fileCreates, getName: () => blob.name, getUrl: () => 'https://example.test/file', setSharing() {} };
-        this.files.set(blob.name, file); return file;
+        const id = 'file-' + state.fileCreates;
+        const file = { getId: () => id, getName: () => blob.name, getSize: () => blob.bytes.length,
+          getUrl: () => 'https://example.test/file', setSharing() {},
+          md5Checksum: crypto.createHash('md5').update(Buffer.from(blob.bytes)).digest('hex') };
+        this.files.set(id, file); driveFiles.set(id, file); return file;
       }
     };
     folders.set(id, folder); return folder;
@@ -91,10 +94,21 @@ function gasFixture() {
       return { waitLock() { if (state.busy || state.lockHeld) throw new Error('lock busy'); held = true; state.lockHeld = true; }, hasLock: () => held, releaseLock() { held = false; state.lockHeld = false; } };
     } },
     SpreadsheetApp: { getActiveSpreadsheet: () => ({ getSheetByName: name => name === 'DATABASE' ? db : client }), flush() {} },
-    DriveApp: { getFolderById(id) { assert(folders.has(id), 'unknown folder ' + id); return folders.get(id); }, Access: { ANYONE_WITH_LINK: 'link' }, Permission: { VIEW: 'view' } },
-    Utilities: { base64Decode: value => value, newBlob: (bytes, mime, name) => ({ bytes, mime, name }) }
+    DriveApp: { getFolderById(id) { assert(folders.has(id), 'unknown folder ' + id); return folders.get(id); },
+      getFileById: id => driveFiles.get(id), Access: { ANYONE_WITH_LINK: 'link' }, Permission: { VIEW: 'view' } },
+    Drive: { Files: { list(options) {
+      assert.equal(state.lockHeld, true, 'content lookup must be serialized with file creation');
+      if (state.driveListOverride) return state.driveListOverride(options);
+      const folderId = options.q.match(/^'([^']+)' in parents and trashed = false$/)[1];
+      return { files: [...folders.get(folderId).files.values()].map(file => ({
+        id: file.getId(), size: String(file.getSize()), md5Checksum: file.md5Checksum
+      })) };
+    } } },
+    Utilities: { base64Decode: value => Array.from(Buffer.from(value, 'base64')),
+      newBlob: (bytes, mime, name) => ({ bytes, mime, name }), DigestAlgorithm: { MD5: 'md5' },
+      computeDigest: (algorithm, bytes) => Array.from(crypto.createHash(algorithm).update(Buffer.from(bytes)).digest()).map(byte => byte > 127 ? byte - 256 : byte) }
   });
-  load(ctx, backend, ['getNextRowNumber', 'findRowByNumber', 'reserveNextRowAndFolders', 'deleteIncompleteData', 'uploadFilesByCategory']);
+  load(ctx, backend, ['getNextRowNumber', 'findRowByNumber', 'reserveNextRowAndFolders', 'deleteIncompleteData', 'createOrReuseUpload_', 'uploadFilesByCategory', 'uploadFilesToSpecificFolder']);
   for (const name of ['assetReservationKey_', 'assetReservationRow_', 'protectAssetReservation_']) if (backend.includes('function ' + name)) load(ctx, backend, [name]);
   const oldDb = structuredClone(db.rows), oldClient = structuredClone(client.rows);
   return { ctx, db, client, props, state, folders, user, oldDb, oldClient,
@@ -215,12 +229,14 @@ function uiFixture() {
     assetNameModal:{show(){},hide(){}},assetModal:{show(){modalShows++;},hide(){}},
     showProgress(){}, hideProgress(){}, updateProgress:(message,value)=>progress.push({message,value}), showAlert:message=>alerts.push(message),
     autoCalc(){}, calculateLandSize(){}, updateSummary(){}, setThaiDateSelectorValue(){},
+    multiPreview(){},
+    DataTransfer:class {constructor(){this.files=[];this.items={add:file=>this.files.push(file)};}},
     FileReader:class {readAsDataURL() {this.result='data:image/png;base64,AA==';this.onload();}},
     google:{script:{get run(){let success,failure;const target={withSuccessHandler(fn){success=fn;return proxy;},withFailureHandler(fn){failure=fn;return proxy;}};
       const proxy=new Proxy(target,{get(obj,key){return obj[key]||((...args)=>{calls.push({fn:key,args});pending.push({success,failure});});}});return proxy;}}}
   });
   vm.runInContext('var isCreatingAsset=false, currentRowData=null, pendingAssetCreation=null, assetFormRevision=0, isSubmitting=false; var assetUploadNames=new WeakMap();',ctx);
-  const names=['showAssetNameModal','createAsset','resetForm','disableFileUploadsInEditMode','uploadFiles','uploadAllFiles'];
+  const names=['showAssetNameModal','createAsset','resetForm','disableFileUploadsInEditMode','uploadFiles','uploadAllFiles','uploadAllFilesToGallery','setSelectedFiles'];
   if(html.includes('function clearAssetForm()'))names.push('clearAssetForm');
   load(ctx,html,names);
   return {ctx,element,calls,alerts,pending,progress,ids,sessionStorage,modalShows:()=>modalShows,
@@ -298,4 +314,168 @@ test('an existing CLIENT-only asset number is skipped, never overwritten', () =>
   const result = f.create();
   assert.equal(result.status, 'success'); assert.equal(result.rowNumber, '05');
   assert.deepEqual(f.client.rows.slice(0, before.length), before);
+});
+
+
+test('reselecting identical content with a different generated name reuses the existing upload', () => {
+  const f = gasFixture();
+  const first = JSON.parse(f.ctx.uploadFilesByCategory(oneFile('first_uuid.png'), '01', 'deed'));
+  const retry = JSON.parse(f.ctx.uploadFilesByCategory(oneFile('second_uuid.png'), '01', 'deed'));
+  assert.equal(retry.status, 'success');
+  assert.equal(retry.uploadedFiles[0].id, first.uploadedFiles[0].id);
+  assert.equal(f.state.fileCreates, 1); assert.equal(f.state.lockHeld, false); f.unchanged();
+});
+test('different content is retained even if its original filename matches', () => {
+  const f = gasFixture();
+  const first = JSON.parse(f.ctx.uploadFilesByCategory(oneFile('photo.png'), '01', 'deed'));
+  const other = oneFile('photo.png'); other[0].data = 'data:image/png;base64,AQ==';
+  const second = JSON.parse(f.ctx.uploadFilesByCategory(other, '01', 'deed'));
+  assert.equal(second.status, 'success'); assert.notEqual(second.uploadedFiles[0].id, first.uploadedFiles[0].id);
+  assert.equal(f.state.fileCreates, 2); f.unchanged();
+});
+test('content deduplication is scoped to each destination folder', () => {
+  const f = gasFixture();
+  const deed = JSON.parse(f.ctx.uploadFilesByCategory(oneFile('photo.png'), '01', 'deed'));
+  const location = JSON.parse(f.ctx.uploadFilesByCategory(oneFile('photo.png'), '01', 'location'));
+  assert.notEqual(deed.uploadedFiles[0].id, location.uploadedFiles[0].id); assert.equal(f.state.fileCreates, 2);
+});
+test('content lookup follows Drive pagination before creating or reusing a file', () => {
+  const f = gasFixture();
+  const first = JSON.parse(f.ctx.uploadFilesByCategory(oneFile('first.png'), '01', 'deed'));
+  const tokens = [];
+  f.state.driveListOverride = options => {
+    tokens.push(options.pageToken || '');
+    return options.pageToken ? {files:[{id:first.uploadedFiles[0].id, size:'1', md5Checksum:crypto.createHash('md5').update(Buffer.from([0])).digest('hex')}]}
+      : {files:[],nextPageToken:'second-page'};
+  };
+  const retry = JSON.parse(f.ctx.uploadFilesByCategory(oneFile('retry.png'), '01', 'deed'));
+  assert.equal(retry.status, 'success'); assert.equal(retry.uploadedFiles[0].id, first.uploadedFiles[0].id);
+  assert.deepEqual(tokens, ['', 'second-page']); assert.equal(f.state.fileCreates, 1);
+});
+test('lock contention and Drive listing failure never create an unchecked duplicate', () => {
+  const f = gasFixture(); f.state.busy = true;
+  assert.equal(JSON.parse(f.ctx.uploadFilesByCategory(oneFile('photo.png'), '01', 'deed')).status, 'error');
+  assert.equal(f.state.fileCreates, 0); f.state.busy = false;
+  f.state.driveListOverride = () => { throw new Error('Drive unavailable'); };
+  assert.equal(JSON.parse(f.ctx.uploadFilesByCategory(oneFile('photo.png'), '01', 'deed')).status, 'error');
+  assert.equal(f.state.fileCreates, 0); assert.equal(f.state.lockHeld, false);
+});
+test('gallery content dedup survives renamed retries and reports partial failures truthfully', () => {
+  const f = gasFixture();
+  const first = JSON.parse(f.ctx.uploadFilesToSpecificFolder(oneFile('gallery_old.png'), 'deed-01'));
+  const retry = JSON.parse(f.ctx.uploadFilesToSpecificFolder(oneFile('gallery_new.png'), 'deed-01'));
+  assert.equal(retry.status, 'success'); assert.equal(retry.uploadedFiles[0].id, first.uploadedFiles[0].id);
+  const mixed = [...oneFile('ok.png'), {name:'fail.png',data:'data:image/png;base64,AQ==',mimeType:'image/png'}];
+  const result = JSON.parse(f.ctx.uploadFilesToSpecificFolder(mixed, 'deed-01'));
+  assert.equal(result.status, 'error'); assert.equal(result.uploadedFiles.length, 1); assert.equal(result.failedFiles.length, 1);
+  assert.equal(f.state.fileCreates, 1); assert.equal(f.state.lockHeld, false);
+});
+
+
+test('asset retry retains and sends only failed files after a partial upload', async () => {
+  const f=uiFixture(), first={name:'one.png',size:100,type:'image/png'}, second={name:'two.png',size:100,type:'image/png'};
+  f.element('deedImages').files=[first,second];
+  const initial=f.ctx.uploadAllFiles('04');const rejected=assert.rejects(initial,/two.png/);
+  await new Promise(resolve=>setImmediate(resolve));
+  f.pending.shift().success(JSON.stringify({status:'success',uploadedFiles:[{id:'one'}]}));
+  await new Promise(resolve=>setImmediate(resolve));
+  f.pending.shift().failure(new Error('response lost'));await rejected;
+  assert.deepEqual(Array.from(f.element('deedImages').files),[second]);
+  assert.deepEqual(Array.from(f.element('deedImages')._selectedFiles),[second]);
+  const retry=f.ctx.uploadAllFiles('04');await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(f.calls.length,3);assert.equal(f.calls[2].args[0][0].name,f.calls[1].args[0][0].name);
+  f.pending.shift().success(JSON.stringify({status:'success',uploadedFiles:[{id:'two'}]}));await retry;
+  assert.equal(f.element('deedImages').files.length,0);
+});
+
+test('gallery partial failure keeps only failed selections and reuses their retry names', async () => {
+  const f=uiFixture(), one={name:'one.png',size:100,type:'image/png'}, two={name:'two.png',size:100,type:'image/png'};
+  f.element('uploadMore').files=[one,two];
+  const initial=f.ctx.uploadAllFilesToGallery('gallery-folder');const rejected=assert.rejects(initial,/1\/2/);
+  await new Promise(resolve=>setImmediate(resolve));
+  f.pending.shift().success(JSON.stringify({status:'success',uploadedFiles:[{id:'one'}]}));
+  await new Promise(resolve=>setImmediate(resolve));
+  f.pending.shift().failure(new Error('lost response'));await rejected;
+  assert.deepEqual(Array.from(f.element('uploadMore')._selectedFiles),[two]);
+  const retry=f.ctx.uploadAllFilesToGallery('gallery-folder');await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(f.calls[2].fn,'uploadFilesToSpecificFolder');
+  assert.equal(f.calls[2].args[0][0].name,f.calls[1].args[0][0].name);
+  assert.equal(f.calls[2].args[1],'gallery-folder');
+  f.pending.shift().success(JSON.stringify({status:'success',uploadedFiles:[{id:'two'}]}));await retry;
+  assert.equal(f.element('uploadMore').files.length,0);
+});
+
+test('oversized gallery files stay pending and report failure without a false success', async () => {
+  const f=uiFixture(), video={name:'large.mp4',size:51*1024*1024,type:'video/mp4'};
+  f.element('uploadMore').files=[video];
+  await assert.rejects(f.ctx.uploadAllFilesToGallery('gallery-folder'),/Google Drive/);
+  assert.equal(f.calls.length,0);assert.deepEqual(Array.from(f.element('uploadMore').files),[video]);
+});
+
+test('admin folder shortcut follows selected gallery and clears for non-admin or invalid IDs', () => {
+  const link={hidden:true,removeAttribute(name){delete this[name];}};
+  const ctx=vm.createContext({document:{getElementById:()=>link},currentUserClass:'admin'});
+  load(ctx,html,['updateGalleryFolderLink']);
+  ctx.updateGalleryFolderLink('deed-folder');assert.equal(link.href,'https://drive.google.com/drive/folders/deed-folder');assert.equal(link.hidden,false);
+  ctx.updateGalleryFolderLink('video-folder');assert(link.href.endsWith('/video-folder'));
+  ctx.currentUserClass='user1';ctx.updateGalleryFolderLink('deed-folder');assert.equal(link.hidden,true);assert.equal(link.href,undefined);
+  ctx.currentUserClass='admin';ctx.updateGalleryFolderLink('null');assert.equal(link.href,undefined);
+  ctx.updateGalleryFolderLink('https://example.com/');assert.equal(link.href,undefined);
+});
+
+
+test('cancelled and saved historical reservations do not raise the next asset number', () => {
+  const f = gasFixture();
+  f.props.set('asset_reservation_cancelled-history', JSON.stringify({rowNumber:'80',state:'cancelled'}));
+  f.props.set('asset_reservation_saved-history', JSON.stringify({rowNumber:'90',state:'saved'}));
+  const before = new Map(f.props);
+  const result = f.create();
+  assert.equal(result.status, 'success'); assert.equal(result.rowNumber, '04');
+  for (const [key, value] of before) assert.equal(f.props.get(key), value);
+  f.unchanged();
+});
+test('a cancelled or historical saved candidate number can be reused when absent from live sheets', () => {
+  for (const state of ['cancelled', 'saved']) {
+    const f = gasFixture();
+    f.props.set('asset_reservation_old-candidate', JSON.stringify({rowNumber:'04',state}));
+    const result = f.create();
+    assert.equal(result.status, 'success'); assert.equal(result.rowNumber, '04'); f.unchanged();
+  }
+});
+test('creating and ready reservations protect occupied candidates alongside CLIENT-only IDs', () => {
+  const f = gasFixture();
+  f.props.set('asset_reservation_creating-draft', JSON.stringify({rowNumber:'04',state:'creating'}));
+  f.props.set('asset_reservation_ready-draft', JSON.stringify({rowNumber:'05',state:'ready'}));
+  f.client.rows.push(['06', 'existing-client-only-folder']);
+  const beforeClient = structuredClone(f.client.rows);
+  const result = f.create();
+  assert.equal(result.status, 'success'); assert.equal(result.rowNumber, '07');
+  assert.deepEqual(f.client.rows.slice(0, beforeClient.length), beforeClient); f.unchanged();
+});
+test('high in-progress reservation IDs stay reserved without skipping free lower candidates', () => {
+  const f = gasFixture();
+  f.props.set('asset_reservation_creating-high', JSON.stringify({rowNumber:'80',state:'creating'}));
+  f.props.set('asset_reservation_ready-high', JSON.stringify({rowNumber:'90',state:'ready'}));
+  const result = f.create();
+  assert.equal(result.status, 'success'); assert.equal(result.rowNumber, '04'); f.unchanged();
+});
+
+
+test('gallery lists manually uploaded large videos from metadata without reading their contents', () => {
+  let blobReads = 0;
+  const files = [
+    {id:'manual-video',name:'seaside.mp4',size:5*1024*1024*1024,mimeType:'video/mp4'},
+    {id:'photo',name:'deed.jpg',size:1234,mimeType:'image/jpeg'}
+  ].map(item => ({
+    getId:()=>item.id,getName:()=>item.name,getSize:()=>item.size,getMimeType:()=>item.mimeType,
+    getBlob(){blobReads++;throw new Error('Large file contents must not be downloaded');}
+  }));
+  let index = 0;
+  const ctx=vm.createContext({console:quiet,DriveApp:{getFolderById:()=>({getName:()=> '34.VDO',getFiles:()=>({hasNext:()=>index<files.length,next:()=>files[index++]})})}});
+  load(ctx,backend,['getFolderFiles']);
+  const result=JSON.parse(ctx.getFolderFiles('video-folder'));
+  assert.equal(result.status,'success');assert.equal(result.totalFiles,2);assert.equal(blobReads,0);
+  assert.equal(result.files[0].mimeType,'video/mp4');assert.equal(result.files[0].size,5*1024*1024*1024);
+  assert.equal(result.files[0].videoUrl,'https://drive.google.com/file/d/manual-video/preview');
+  assert.equal(result.files[1].mimeType,'image/jpeg');assert.equal(result.files[1].viewUrl,'https://lh3.googleusercontent.com/d/photo');
 });

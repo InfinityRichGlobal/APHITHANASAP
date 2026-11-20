@@ -3897,7 +3897,7 @@ display: flex;
                                         รูปถ่ายโฉนด
                                     </label>
                                     <input type="file" class="form-control" id="deedImages" 
-                                           accept="image/*" multiple onchange="multiPreview(this, 'deedPreview')">
+                                           accept="image/*" multiple onchange="handleFileSelection(this, 'deedPreview')">
                                     <div id="deedPreview" class="preview-container mt-2"></div>
                                 </div>
                                 <div class="col-md-4 mb-3">
@@ -3906,7 +3906,7 @@ display: flex;
                                         รูปถ่ายสถานที่จริง
                                     </label>
                                     <input type="file" class="form-control" id="locationImages" 
-                                           accept="image/*" multiple onchange="multiPreview(this, 'locationPreview')">
+                                           accept="image/*" multiple onchange="handleFileSelection(this, 'locationPreview')">
                                     <div id="locationPreview" class="preview-container mt-2"></div>
                                 </div>
                                 <div class="col-md-4 mb-3">
@@ -3915,7 +3915,8 @@ display: flex;
                                         VDO ทรัพย์สิน
                                     </label>
                                     <input type="file" class="form-control" id="vdoFiles" 
-                                           accept="video/*" multiple onchange="multiPreview(this, 'vdoPreview')">
+                                           accept="video/*" multiple onchange="handleFileSelection(this, 'vdoPreview')">
+                                    <small class="text-muted d-block mt-2">อัปโหลดวิดีโอโดยตรงได้: บันทึกข้อมูลแล้วเปิดคอลัมน์วิดีโอในตาราง กด “เปิดโฟลเดอร์ Google Drive”</small>
                                     <div id="vdoPreview" class="preview-container mt-2"></div>
                                 </div>
                             </div>
@@ -4021,7 +4022,7 @@ display: flex;
                                         หลักฐานการซื้อขาย
                                     </label>
                                     <input type="file" class="form-control" id="transactionImages" 
-                                           accept="image/*" multiple onchange="multiPreview(this, 'transactionPreview')">
+                                           accept="image/*" multiple onchange="handleFileSelection(this, 'transactionPreview')">
                                     <div id="transactionPreview" class="preview-container mt-2"></div>
                                 </div>
                             </div>
@@ -4337,7 +4338,7 @@ display: flex;
                 </div>
                 <div class="modal-body">
                     <div class="row mb-3">
-                        <div class="col-md-8">
+                        <div class="col-md-6">
                             <div class="gallery-info">
                                 <span class="badge bg-primary me-2">
                                     <i class="bi bi-file-earmark me-1"></i>
@@ -4349,11 +4350,18 @@ display: flex;
                                 </span>
                             </div>
                         </div>
-                        <div class="col-md-4 text-end" id="galleryControls">
+                        <div class="col-md-6 text-end" id="galleryControls" style="display: none;">
+                            <a id="galleryFolderLink" class="btn btn-outline-primary btn-sm me-2 mb-2" target="_blank" rel="noopener noreferrer" hidden>
+                                <i class="bi bi-folder2-open me-1"></i>เปิดโฟลเดอร์ Google Drive
+                            </a>
                             <label for="uploadMore" class="btn btn-danger btn-sm me-2">
                                 <i class="bi btn-sm bi-cloud-upload me-1"></i>เพิ่มไฟล์
                             </label>
                             <input type="file" id="uploadMore" multiple accept="image/*,video/*" style="display: none;">
+                            <button type="button" class="btn btn-outline-secondary btn-sm mb-2" onclick="loadImagesFromFolder(currentFolderId)" title="โหลดรายการไฟล์หลังอัปโหลดใน Google Drive">
+                                <i class="bi bi-arrow-clockwise me-1"></i>รีเฟรชไฟล์
+                            </button>
+                            <small class="text-muted d-block">อัปโหลดวิดีโอใน Google Drive แล้วกลับมากดรีเฟรชไฟล์</small>
                         </div>
                     </div>
                     
@@ -4866,12 +4874,24 @@ let galleryImages = [];
 let currentGalleryIndex = 0;
 let galleryModal;
 let currentFolderId = '';
+let galleryLoadRevision = 0;
+
+function updateGalleryFolderLink(folderId) {
+    const link = document.getElementById('galleryFolderLink');
+    if (!link) return;
+    const valid = typeof folderId === 'string' && /^[A-Za-z0-9_-]+$/.test(folderId) && !['undefined', 'null'].includes(folderId);
+    const visible = currentUserClass === 'admin' && valid;
+    link.hidden = !visible;
+    if (visible) link.href = 'https://drive.google.com/drive/folders/' + encodeURIComponent(folderId);
+    else link.removeAttribute('href');
+}
 
 function showGallery(folderId, title) {
     console.log('=== IMPROVED GALLERY SYSTEM (STABLE) ===');
     console.log('Folder ID:', folderId);
     console.log('Title:', title);
     
+    updateGalleryFolderLink(folderId);
     if (!folderId || 
         folderId === "undefined" || 
         folderId === "null" || 
@@ -4883,6 +4903,13 @@ function showGallery(folderId, title) {
         return;
     }
     
+    if (currentFolderId !== folderId) {
+        const uploadInput = document.getElementById('uploadMore');
+        if (uploadInput) {
+            setSelectedFiles(uploadInput, []);
+            multiPreview(uploadInput, 'galleryUploadPreview');
+        }
+    }
     currentFolderId = folderId;
     galleryImages = [];
     currentGalleryIndex = 0;
@@ -4916,16 +4943,21 @@ console.log('✅ Gallery JavaScript ส่วนที่เหลือ - เ�
 
 function loadImagesFromFolder(folderId) {
     console.log('กำลังโหลดรูปภาพจากโฟลเดอร์:', folderId);
+    if (!folderId || folderId !== currentFolderId) return;
+    const revision = ++galleryLoadRevision;
+    document.getElementById('galleryLoading').style.display = 'block';
     
     if (typeof google !== 'undefined' && google.script && google.script.run) {
         console.log('พบ google.script.run - กำลังเรียกใช้ getFolderFiles');
         
         google.script.run
             .withSuccessHandler(function(result) {
+                if (revision !== galleryLoadRevision || folderId !== currentFolderId) return;
                 console.log('ได้รับข้อมูลจาก getFolderFiles:', result);
                 handleImagesLoaded(result);
             })
             .withFailureHandler(function(error) {
+                if (revision !== galleryLoadRevision || folderId !== currentFolderId) return;
                 console.error('เกิดข้อผิดพลาดในการโหลดรูปภาพ:', error);
                 document.getElementById('galleryLoading').style.display = 'none';
                 document.getElementById('galleryContent').innerHTML = 
@@ -5074,9 +5106,7 @@ function renderImprovedGallery() {
     
     setupKeyboardNavigation();
     
-    setTimeout(function() {
-        setupGalleryUploadButton();
-    }, 100);
+    setupGalleryUploadButton();
     
     console.log('Gallery แสดงผล ' + galleryImages.length + ' ไฟล์สำเร็จ');
 }
@@ -6724,6 +6754,7 @@ function clearAssetForm() {
     currentRowData = null;
     ['deedImages', 'locationImages', 'transactionImages', 'vdoFiles'].forEach(id => {
         const input = document.getElementById(id);
+        input._selectedFiles = [];
         const container = id === 'transactionImages' ? input.closest('.row') : input.closest('.col-md-4');
         input.style.display = '';
         input.disabled = false;
@@ -6975,8 +7006,9 @@ async function submitAll() {
         
         hideProgress();
         const saved = document.getElementById('assetForm').getAttribute('data-saved') === 'true';
+        if (saved) loadTable();
         showAlert((saved ? 'ข้อมูลทรัพย์สินบันทึกแล้ว แต่อัปโหลดไฟล์ยังไม่ครบ: ' : 'เกิดข้อผิดพลาด: ') + error.message +
-            (saved ? '\nกรุณากดบันทึกอีกครั้งเพื่อลองอัปโหลดไฟล์ที่เหลือ' : ''), 'error');
+            (saved ? '\nไฟล์ที่สำเร็จแล้วจะไม่ถูกส่งซ้ำ กดบันทึกเพื่อลองเฉพาะไฟล์ที่เหลือ หรือปิดหน้าต่างแล้วเปิดคอลัมน์ไฟล์ในตารางเพื่ออัปโหลดตรงผ่าน Google Drive' : ''), 'error');
         console.error('Submit error:', error);
     } finally {
         // ปลดล็อกปุ่มบันทึกเสมอ ไม่ว่าสำเร็จหรือผิดพลาด
@@ -7547,7 +7579,6 @@ function buildTable(headers, data) {
                                 return '<i class="bi ' + icons[iconIndex] + ' gallery-btn" ' +
        'data-folder-id="' + data + '" ' +
        'data-title="' + titles[iconIndex] + '" ' +
-       'onclick="showGallery(\'' + data + '\', \'' + titles[iconIndex] + '\')" ' +
        'style="cursor: pointer; font-size: 1.2rem; padding: 5px;">' +
        '</i>';
                             }
@@ -8799,7 +8830,9 @@ function setupGalleryUploadButton() {
         return;
     }
     
+    const pendingFiles = Array.from(uploadInput.files || []);
     const newUploadInput = uploadInput.cloneNode(true);
+    setSelectedFiles(newUploadInput, pendingFiles);
     uploadInput.parentNode.replaceChild(newUploadInput, uploadInput);
     
     const oldPreview = document.getElementById('galleryUploadPreview');
@@ -8863,22 +8896,9 @@ function setupGalleryUploadButton() {
     uploadSection.innerHTML = uploadHTML;
     
     newUploadInput.addEventListener('change', function(e) {
-        const files = e.target.files;
-        
-        if (!files || files.length === 0) {
-            return;
-        }
-        
-        console.log('Selected files:', files.length);
-        
-        document.getElementById('previewStep').style.display = 'block';
-        document.getElementById('uploadStep').style.display = 'block';
-        
-        document.getElementById('fileCountInfo').innerHTML = 
-            '<i class="bi bi-file-earmark me-1"></i>เลือกไฟล์แล้ว <strong>' + files.length + '</strong> ไฟล์';
-        
-        multiPreview(newUploadInput, 'galleryUploadPreview');
+        handleFileSelection(newUploadInput, 'galleryUploadPreview');
     });
+    multiPreview(newUploadInput, 'galleryUploadPreview');
     
     const uploadButton = document.getElementById('galleryUploadBtn');
     if (uploadButton) {
@@ -8921,7 +8941,7 @@ async function submitGalleryFiles() {
             hideProgress();
             showSuccessModal('อัพโหลดสำเร็จ', 'อัพโหลดไฟล์ไปยัง Gallery สำเร็จ');
             
-            uploadInput.value = '';
+            setSelectedFiles(uploadInput, []);
             document.getElementById('galleryUploadPreview').innerHTML = '';
             document.getElementById('previewStep').style.display = 'none';
             document.getElementById('uploadStep').style.display = 'none';
@@ -9434,13 +9454,14 @@ function uploadFilesToFolder(fileData, folderId) {
 
 // Reuse each file's upload name after a lost response; the backend can return the existing file.
 var assetUploadNames = new WeakMap();
-async function uploadFiles(files, rowNumber, category) {
+async function uploadFiles(files, rowNumber, category, folderId) {
     const uploadedFiles = [];
     const failedFiles = [];
     for (let i = 0; i < files.length; i++) {
         const file = files[i];
         try {
-            if (file.size > 200 * 1024 * 1024) throw new Error('ไฟล์ใหญ่เกิน 200 MB');
+            const maxSizeMB = folderId ? 50 : 200;
+            if (file.size > maxSizeMB * 1024 * 1024) throw new Error('ไฟล์ใหญ่เกิน ' + maxSizeMB + ' MB กรุณาอัปโหลดตรงใน Google Drive');
             updateProgress('กำลังอัพโหลด ' + category + ' (' + (i + 1) + '/' + files.length + '): ' + file.name,
                 Math.round((i / files.length) * 40) + 50);
             const base64 = await new Promise((resolve, reject) => {
@@ -9451,11 +9472,11 @@ async function uploadFiles(files, rowNumber, category) {
             });
             let names = assetUploadNames.get(file);
             if (!names) { names = {}; assetUploadNames.set(file, names); }
-            const key = String(rowNumber) + ':' + category;
+            const key = folderId ? 'folder:' + folderId : String(rowNumber) + ':' + category;
             if (!names[key]) names[key] = category + '_' + crypto.randomUUID() + '_' + file.name;
             const singleFile = [{ name: names[key], data: base64, mimeType: file.type, size: file.size }];
             const result = await new Promise((resolve, reject) => {
-                google.script.run
+                const runner = google.script.run
                     .withSuccessHandler(response => {
                         try {
                             const data = typeof response === 'string' ? JSON.parse(response) : response;
@@ -9464,12 +9485,13 @@ async function uploadFiles(files, rowNumber, category) {
                             } else resolve(data);
                         } catch (error) { reject(error); }
                     })
-                    .withFailureHandler(reject)
-                    .uploadFilesByCategory(singleFile, rowNumber, category);
+                    .withFailureHandler(reject);
+                if (folderId) runner.uploadFilesToSpecificFolder(singleFile, folderId);
+                else runner.uploadFilesByCategory(singleFile, rowNumber, category);
             });
             uploadedFiles.push(...result.uploadedFiles);
         } catch (error) {
-            failedFiles.push({ name: file.name, message: error.message || String(error) });
+            failedFiles.push({ file: file, name: file.name, message: error.message || String(error) });
         }
     }
     return { status: failedFiles.length ? 'error' : 'success', uploadedFiles: uploadedFiles, failedFiles: failedFiles };
@@ -9887,244 +9909,128 @@ function createPaymentForm(nextRound) {
     return formHTML;
 }
 
-function handleFileSelection(input) {
-    multiPreview(input, input.id.replace('Images', 'Preview').replace('Files', 'Preview'));
+function setSelectedFiles(input, files) {
+    const transfer = new DataTransfer();
+    Array.from(files || []).forEach(file => transfer.items.add(file));
+    input.files = transfer.files;
+    input._selectedFiles = Array.from(input.files);
+}
+
+function handleFileSelection(input, containerId) {
+    // Browsers replace FileList on every pick; keep the accumulated queue separately.
+    const selected = new Map();
+    [...(input._selectedFiles || []), ...Array.from(input.files || [])].forEach(file => {
+        const key = JSON.stringify([file.name, file.size, file.lastModified, file.type, file.webkitRelativePath || '']);
+        if (!selected.has(key)) selected.set(key, file);
+    });
+    setSelectedFiles(input, Array.from(selected.values()));
+    multiPreview(input, containerId || input.id.replace('Images', 'Preview').replace('Files', 'Preview'));
 }
 
 function multiPreview(input, containerId) {
-    console.log('multiPreview called:', { inputId: input.id, filesCount: input.files.length });
-    
     const container = document.getElementById(containerId);
-    if (!container) {
-        console.error('Container not found:', containerId);
-        return;
-    }
-    
+    if (!container) return;
     container.innerHTML = '';
-    
-    if (input.files && input.files.length > 0) {
-        const processedFiles = new Set();
-        
-        Array.from(input.files).forEach(function(file, index) {
-            const fileKey = file.name + '_' + file.size + '_' + index;
-            
-            if (processedFiles.has(fileKey)) {
-                console.log('File ' + fileKey + ' already processed, skipping');
-                return;
-            }
-            
-            processedFiles.add(fileKey);
-            
-            const isHeic = file.name.toLowerCase().includes('.heic') || file.type === 'image/heic';
-            
-            if (file.type.startsWith('video/')) {
-                const reader = new FileReader();
-                reader.onload = function(e) {
-                    if (container.querySelector('[data-file-key="' + fileKey + '"]')) {
-                        console.log('Preview for ' + fileKey + ' already exists');
-                        return;
-                    }
-                    
-                    const previewItem = document.createElement('div');
-                    previewItem.className = 'preview-item';
-                    previewItem.setAttribute('data-index', index);
-                    previewItem.setAttribute('data-file-key', fileKey);
-                    
-                    previewItem.innerHTML = 
-                        '<video width="120" height="120" controls class="preview-img">' +
-                        '<source src="' + e.target.result + '" type="' + file.type + '">' +
-                        '</video>' +
-                        '<button type="button" class="preview-remove" onclick="removeGalleryPreview(this, \'' + input.id + '\', ' + index + ')">×</button>' +
-                        '<small class="file-name">' + file.name + '</small>';
-                    
-                    container.appendChild(previewItem);
-                    console.log('Video preview ' + (index + 1) + ' added');
-                };
-                reader.readAsDataURL(file);
-                
-            } else if (isHeic) {
-                if (container.querySelector('[data-file-key="' + fileKey + '"]')) {
-                    console.log('HEIC preview for ' + fileKey + ' already exists');
-                    return;
-                }
-                
-                const previewItem = document.createElement('div');
-                previewItem.className = 'preview-item';
-                previewItem.setAttribute('data-index', index);
-                previewItem.setAttribute('data-file-key', fileKey);
-                
-                previewItem.innerHTML = 
-                    '<div class="heic-placeholder preview-img">' +
-                    '<i class="bi bi-image fs-1 text-primary"></i>' +
-                    '<div class="heic-label">HEIC</div>' +
-                    '</div>' +
-                    '<button type="button" class="preview-remove" onclick="removeGalleryPreview(this, \'' + input.id + '\', ' + index + ')">×</button>' +
-                    '<small class="file-name">' + file.name + '</small>';
-                
-                container.appendChild(previewItem);
-                console.log('HEIC preview ' + (index + 1) + ' added');
-                
+    // Ignore readers finishing after another selection/removal/reset rendered this queue.
+    const revision = (container._previewRevision || 0) + 1;
+    container._previewRevision = revision;
+
+    Array.from(input.files || []).forEach(function(file, index) {
+        const previewItem = document.createElement('div');
+        previewItem.className = 'preview-item';
+        previewItem.setAttribute('data-index', index);
+        container.appendChild(previewItem);
+
+        const isHeic = /\.heic$/i.test(file.name) || file.type === 'image/heic';
+        if (isHeic) {
+            const placeholder = document.createElement('div');
+            placeholder.className = 'heic-placeholder preview-img';
+            placeholder.innerHTML = '<i class="bi bi-image fs-1 text-primary"></i><div class="heic-label">HEIC</div>';
+            previewItem.appendChild(placeholder);
+        } else {
+            const isVideo = file.type.startsWith('video/');
+            const media = document.createElement(isVideo ? 'video' : 'img');
+            media.className = 'preview-img';
+            if (isVideo) {
+                media.width = 120;
+                media.height = 120;
+                media.controls = true;
             } else {
-                const reader = new FileReader();
-                reader.onload = function(e) {
-                    if (container.querySelector('[data-file-key="' + fileKey + '"]')) {
-                        console.log('Preview for ' + fileKey + ' already exists');
-                        return;
-                    }
-                    
-                    const previewItem = document.createElement('div');
-                    previewItem.className = 'preview-item';
-                    previewItem.setAttribute('data-index', index);
-                    previewItem.setAttribute('data-file-key', fileKey);
-                    
-                    previewItem.innerHTML = 
-                        '<img src="' + e.target.result + '" alt="Preview ' + (index + 1) + '" class="preview-img">' +
-                        '<button type="button" class="preview-remove" onclick="removeGalleryPreview(this, \'' + input.id + '\', ' + index + ')">×</button>' +
-                        '<small class="file-name">' + file.name + '</small>';
-                    
-                    container.appendChild(previewItem);
-                    console.log('Image preview ' + (index + 1) + ' added');
-                };
-                reader.readAsDataURL(file);
+                media.alt = 'Preview ' + (index + 1);
             }
-        });
-    } else {
-        console.log('No files to preview');
+            previewItem.appendChild(media);
+            const reader = new FileReader();
+            reader.onload = function(e) {
+                if (container._previewRevision === revision) media.src = e.target.result;
+            };
+            reader.readAsDataURL(file);
+        }
+
+        const removeButton = document.createElement('button');
+        removeButton.type = 'button';
+        removeButton.className = 'preview-remove';
+        removeButton.textContent = '×';
+        removeButton.onclick = function() { removeGalleryPreview(removeButton, input.id, index); };
+        previewItem.appendChild(removeButton);
+        const name = document.createElement('small');
+        name.className = 'file-name';
+        name.textContent = file.name;
+        previewItem.appendChild(name);
+    });
+
+    if (input.id === 'uploadMore') {
+        const count = input.files.length;
+        const previewStep = document.getElementById('previewStep');
+        const uploadStep = document.getElementById('uploadStep');
+        const fileCountInfo = document.getElementById('fileCountInfo');
+        if (previewStep) previewStep.style.display = count ? 'block' : 'none';
+        if (uploadStep) uploadStep.style.display = count ? 'block' : 'none';
+        if (fileCountInfo) fileCountInfo.textContent = count ? 'เลือกไฟล์แล้ว ' + count + ' ไฟล์' : 'ยังไม่มีไฟล์ที่เลือก';
     }
 }
 
 function removeGalleryPreview(button, inputId, index) {
-    console.log('removeGalleryPreview called:', { inputId, index });
-    
     const input = document.getElementById(inputId);
-    const dt = new DataTransfer();
-    
-    Array.from(input.files).forEach(function(file, i) {
-        if (i !== index) {
-            dt.items.add(file);
-        }
-    });
-    
-    input.files = dt.files;
-    console.log('Files after removal:', input.files.length);
-    
-    const containerId = button.closest('.preview-container').id;
-    console.log('Updating preview container:', containerId);
-    multiPreview(input, containerId);
+    setSelectedFiles(input, Array.from(input.files).filter((file, i) => i !== index));
+    multiPreview(input, button.closest('.preview-container').id);
 }
 
 async function uploadAllFilesToGallery(folderId) {
-    console.log('=== UPLOAD ALL FILES TO GALLERY (IMPROVED) ===');
-    console.log('Folder ID:', folderId);
-    
     const fileInput = document.getElementById('uploadMore');
-    if (!fileInput || !fileInput.files.length) {
-        console.log('No files to upload');
-        throw new Error('ไม่มีไฟล์ที่ต้องการอัพโหลด');
+    if (!fileInput || !fileInput.files.length) throw new Error('ไม่มีไฟล์ที่ต้องการอัปโหลด');
+    const files = Array.from(fileInput.files);
+    const result = await uploadFiles(files, null, 'gallery', folderId);
+    setSelectedFiles(fileInput, result.failedFiles.map(item => item.file));
+    multiPreview(fileInput, 'galleryUploadPreview');
+    if (result.failedFiles.length) {
+        throw new Error('อัปโหลดสำเร็จ ' + result.uploadedFiles.length + '/' + files.length + ' ไฟล์ ไฟล์ที่สำเร็จแล้วจะไม่ถูกส่งซ้ำ\n' +
+            result.failedFiles.map(item => item.name + ': ' + item.message).join('\n') +
+            '\nลองอัปโหลดเฉพาะไฟล์ที่เหลือ หรือกดเปิดโฟลเดอร์ Google Drive เพื่ออัปโหลดโดยตรง');
     }
-    
-    const files = fileInput.files;
-    const total = files.length;
-    console.log('Processing ' + total + ' files for gallery upload (Original Full Resolution)');
-    
-    const allUploaded = [];
-    
-    for (let i = 0; i < total; i++) {
-        const file = files[i];
-        console.log('Processing file ' + (i + 1) + '/' + total + ': ' + file.name);
-        
-        if (file.size > 50 * 1024 * 1024) {
-            console.warn('File ' + file.name + ' too large (' + file.size + ' bytes), skipping');
-            continue;
-        }
-        
-        const pct = Math.round((i / total) * 70) + 20;
-        updateProgress('กำลังอัพโหลดไฟล์ต้นฉบับ (' + (i + 1) + '/' + total + '): ' + file.name, pct);
-
-        const base64 = await new Promise(function(resolve, reject) {
-            const reader = new FileReader();
-            reader.onload = function() { resolve(reader.result); };
-            reader.onerror = function() { reject(new Error('Failed to read file: ' + file.name)); };
-            reader.readAsDataURL(file);
-        });
-        
-        const singleFile = [{
-            name: 'gallery_' + Date.now() + '_' + i + '_' + file.name,
-            data: base64,
-            mimeType: file.type,
-            size: file.size
-        }];
-
-        try {
-            const res = await new Promise(function(resolve, reject) {
-                google.script.run
-                    .withSuccessHandler(function(result) {
-                        try {
-                            const data = (typeof result === 'string') ? JSON.parse(result) : result;
-                            if (data.status === 'success') resolve(data);
-                            else reject(new Error(data.message));
-                        } catch (parseError) {
-                            reject(new Error('การแปลงข้อมูลผิดพลาด'));
-                        }
-                    })
-                    .withFailureHandler(function(error) {
-                        reject(new Error(error.message || 'เกิดข้อผิดพลาดในการอัพโหลด'));
-                    })
-                    .uploadFilesToSpecificFolder(singleFile, folderId);
-            });
-            if (res && res.uploadedFiles) {
-                allUploaded.push.apply(allUploaded, res.uploadedFiles);
-            }
-        } catch (err) {
-            console.error('File upload failed:', file.name, err.message);
-        }
-    }
-    
-    if (allUploaded.length === 0) {
-        throw new Error('ไม่สามารถอัพโหลดไฟล์ได้ กรุณาลองใหม่อีกครั้ง');
-    }
-    
-    return {
-        status: 'success',
-        uploadedFiles: allUploaded,
-        totalFiles: allUploaded.length
-    };
+    return { status: 'success', uploadedFiles: result.uploadedFiles, totalFiles: files.length };
 }
 
 function removePreview(button, inputId, index) {
-    console.log('removePreview called:', { inputId, index });
-    
-    const input = document.getElementById(inputId);
-    const dt = new DataTransfer();
-    
-    Array.from(input.files).forEach((file, i) => {
-        if (i !== index) {
-            dt.items.add(file);
-        }
-    });
-    
-    input.files = dt.files;
-    console.log('Files after removal:', input.files.length);
-    
-    const containerId = button.closest('.preview-container').id;
-    console.log('Updating preview container:', containerId);
-    multiPreview(input, containerId);
+    removeGalleryPreview(button, inputId, index);
 }
 
 async function uploadAllFiles(rowNumber) {
     const fileInputs = [
-        { id: 'deedImages', category: 'deed' },
-        { id: 'locationImages', category: 'location' },
-        { id: 'transactionImages', category: 'transaction' },
-        { id: 'vdoFiles', category: 'vdo' }
+        { id: 'deedImages', category: 'deed', preview: 'deedPreview' },
+        { id: 'locationImages', category: 'location', preview: 'locationPreview' },
+        { id: 'transactionImages', category: 'transaction', preview: 'transactionPreview' },
+        { id: 'vdoFiles', category: 'vdo', preview: 'vdoPreview' }
     ];
     const totalFiles = fileInputs.reduce((total, input) => total + document.getElementById(input.id).files.length, 0);
     let uploadedCount = 0;
     const failures = [];
     for (const input of fileInputs) {
-        const files = document.getElementById(input.id).files;
+        const fileInput = document.getElementById(input.id);
+        const files = Array.from(fileInput.files);
         if (!files.length) continue;
         const result = await uploadFiles(files, rowNumber, input.category);
+        setSelectedFiles(fileInput, result.failedFiles.map(item => item.file));
+        multiPreview(fileInput, input.preview);
         uploadedCount += result.uploadedFiles.length;
         failures.push(...result.failedFiles);
         updateProgress('อัปโหลดสำเร็จ ' + uploadedCount + '/' + totalFiles + ' ไฟล์',

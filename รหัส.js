@@ -1808,14 +1808,18 @@ function reserveNextRowAndFolders(assetName, requestId, sessionKey) {
     }
     if (!record) {
       let nextNumber = getNextRowNumber();
-      // Include interrupted reservations so another request cannot reuse their number.
+      // Live sheets own saved IDs. Historical cancelled/saved reservations must not
+      // raise the next number after a cancellation or a verified numbering repair.
+      const occupiedNumbers = new Set(clientSheet.getDataRange().getValues().slice(1).map(row => parseInt(row[0], 10)));
       const properties = props.getProperties();
       Object.keys(properties).filter(k => k.indexOf('asset_reservation_') === 0).forEach(k => {
         const previous = JSON.parse(properties[k]);
-        nextNumber = Math.max(nextNumber, (parseInt(previous.rowNumber, 10) || 0) + 1);
+        if (previous && ['creating', 'ready'].includes(previous.state)) {
+          occupiedNumbers.add(parseInt(previous.rowNumber, 10));
+        }
       });
-      const clientNumbers = new Set(clientSheet.getDataRange().getValues().slice(1).map(row => parseInt(row[0], 10)));
-      while (clientNumbers.has(nextNumber)) nextNumber++;
+      // Keep in-progress IDs reserved without jumping over unrelated free numbers.
+      while (occupiedNumbers.has(nextNumber)) nextNumber++;
       record = { owner: currentUser.email, assetName: assetName, rowNumber: String(nextNumber).padStart(2, '0'),
         state: 'creating', createdAt: new Date().toISOString(), mainFolderId: '', subfolderIds: [] };
       props.setProperty(key, JSON.stringify(record));
@@ -2603,7 +2607,8 @@ function getFolderFiles(folderId) {
             
             try {
                 const fileId = file.getId();
-                const mimeType = file.getBlob().getContentType();
+                // Use metadata so listing a manually uploaded video never reads its contents.
+                const mimeType = file.getMimeType();
                 
                 const fileInfo = {
                     id: fileId,
@@ -3547,6 +3552,37 @@ function deleteUser(ss, memberIndex) {
   };
 }
 
+// Compare content within the destination folder, so retries and reselecting a file
+// cannot duplicate a successful upload even when the generated filename changes.
+function createOrReuseUpload_(folder, file) {
+  const bytes = Utilities.base64Decode(file.data.split(',')[1]);
+  const checksum = Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, bytes)
+    .map(function(byte) { return ('0' + ((byte + 256) % 256).toString(16)).slice(-2); }).join('');
+  const blob = Utilities.newBlob(bytes, file.mimeType, file.name);
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(30000);
+    let pageToken;
+    do {
+      const options = {
+        q: "'" + folder.getId().replace(/'/g, "\\'") + "' in parents and trashed = false",
+        fields: 'nextPageToken,files(id,size,md5Checksum)',
+        pageSize: 1000
+      };
+      if (pageToken) options.pageToken = pageToken;
+      const page = Drive.Files.list(options);
+      const existing = (page.files || []).find(function(candidate) {
+        return candidate.md5Checksum === checksum && Number(candidate.size) === bytes.length;
+      });
+      if (existing) return DriveApp.getFileById(existing.id);
+      pageToken = page.nextPageToken;
+    } while (pageToken);
+    return folder.createFile(blob);
+  } finally {
+    if (lock.hasLock()) lock.releaseLock();
+  }
+}
+
 function uploadFilesToSpecificFolder(fileData, folderId) {
   try {
     const currentUser = getCurrentUser();
@@ -3566,32 +3602,14 @@ function uploadFilesToSpecificFolder(fileData, folderId) {
     }
     
     const uploadedFiles = [];
+    const failedFiles = [];
     
     for (let i = 0; i < fileData.length; i++) {
       const file = fileData[i];
       
       try {
-        // ตรวจสอบไฟล์ซ้ำในโฟลเดอร์เพื่อป้องกันการอัปโหลดเบิ้ล
-        const existingFiles = folder.getFilesByName(file.name);
-        if (existingFiles.hasNext()) {
-          const existingFile = existingFiles.next();
-          uploadedFiles.push({
-            id: existingFile.getId(),
-            name: existingFile.getName(),
-            size: existingFile.getSize(),
-            mimeType: file.mimeType,
-            downloadUrl: `https://drive.google.com/uc?export=download&id=${existingFile.getId()}`,
-            viewUrl: `https://lh3.googleusercontent.com/d/${existingFile.getId()}`
-          });
-          continue;
-        }
+        const driveFile = createOrReuseUpload_(folder, file);
 
-        const base64Data = file.data.split(',')[1];
-        const bytes = Utilities.base64Decode(base64Data);
-        const blob = Utilities.newBlob(bytes, file.mimeType, file.name);
-        
-        const driveFile = folder.createFile(blob);
-        
         driveFile.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
         
         uploadedFiles.push({
@@ -3604,18 +3622,16 @@ function uploadFilesToSpecificFolder(fileData, folderId) {
         });
         
       } catch (fileError) {
+        failedFiles.push({ name: file.name, message: fileError.toString() });
         console.error(`Error uploading file ${file.name}:`, fileError);
-        continue;
       }
     }
     
-    if (uploadedFiles.length === 0) {
-      throw new Error('ไม่สามารถอัพโหลดไฟล์ใดๆ ได้');
-    }
-    
     return JSON.stringify({
-      status: 'success',
-      message: 'อัพโหลดไฟล์สำเร็จ',
+      status: failedFiles.length || !uploadedFiles.length ? 'error' : 'success',
+      message: failedFiles.length ? failedFiles.map(function(file) { return file.name + ': ' + file.message; }).join('; ') :
+        (uploadedFiles.length ? 'อัพโหลดไฟล์สำเร็จ' : 'ไม่มีไฟล์ที่อัปโหลดสำเร็จ'),
+      failedFiles: failedFiles,
       uploadedFiles: uploadedFiles,
       totalFiles: uploadedFiles.length,
       folderName: folder.getName()
@@ -4007,30 +4023,8 @@ function uploadFilesByCategory(fileData, rowNumber, category) {
     
     fileData.forEach(function(file, index) {
       try {
-        // ตรวจสอบไฟล์ซ้ำในโฟลเดอร์เพื่อป้องกันการอัปโหลดเบิ้ล
-        const existingFiles = targetFolder.getFilesByName(file.name);
-        if (existingFiles.hasNext()) {
-          const existingFile = existingFiles.next();
-          existingFile.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
-          uploadedFiles.push({
-            id: existingFile.getId(),
-            name: existingFile.getName(),
-            url: existingFile.getUrl(),
-            viewUrl: 'https://drive.google.com/file/d/' + existingFile.getId() + '/view',
-            directUrl: 'https://lh3.googleusercontent.com/d/' + existingFile.getId(),
-            folderId: targetFolderId
-          });
-          return;
-        }
+        const driveFile = createOrReuseUpload_(targetFolder, file);
 
-        const blob = Utilities.newBlob(
-          Utilities.base64Decode(file.data.split(',')[1]),
-          file.mimeType,
-          file.name
-        );
-        
-        const driveFile = targetFolder.createFile(blob);
-        
         driveFile.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
         
         uploadedFiles.push({
